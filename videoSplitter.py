@@ -1,9 +1,9 @@
 import cv2
 import os
 
-video_path = r'C:\Users\MSI\Desktop\data.mp4'
-save_dir = r'./data/frames'
-# os.makedirs(save_dir, exist_ok=True)
+video_path = r'C:\Users\MSI\Desktop\cup.mp4'
+save_dir = r'./data/cup'
+os.makedirs(save_dir, exist_ok=True)
 
 cap = cv2.VideoCapture(video_path)
 count = 0

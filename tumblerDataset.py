@@ -5,15 +5,15 @@ from PIL import Image
 import numpy as np
 import os
 
-class tumblerDataset(Dataset):
+class sDataset(Dataset):
     def __init__(self, img_dir):
         self.img_dir = img_dir
         self.img_files = sorted(os.listdir(img_dir))
 
         self.K = torch.tensor([
-                [600.0, 0.0, 320.0], 
-                [.00, 600.0, 96.0], 
-                [0.0, 0.0, 1.0]
+                [600.0,   0.0, 320.0],
+                [  0.0, 600.0,  96.0],
+                [  0.0,   0.0,   1.0]
             ], dtype=torch.float32)
         # self.K = torch.stack([K, K, K], dim=0)
         self.transform = transforms.Compose([

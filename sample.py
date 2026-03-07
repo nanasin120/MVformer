@@ -7,7 +7,7 @@ from poseNetwork import poseNetwork
 from Voxformer import VoxFormer
 from projector import projector
 from Loss import Minimum_Reprojection_Loss, Smooth_Loss
-from tumblerDataset import tumblerDataset
+from tumblerDataset import sDataset
 import random
 import matplotlib
 import matplotlib.pyplot as plt
@@ -17,10 +17,10 @@ from draw_voxel import drawVoxel
 
 # B, C, H, W = 8, 3, 192, 640
 
-img_dir = r'data\frames'
-dataset = tumblerDataset(img_dir=img_dir)
+img_dir = r'data\tumbler'
+dataset = sDataset(img_dir=img_dir)
 sample_idx = random.randint(0, len(dataset))
-sample = dataset[sample_idx]
+sample = dataset[0]
 
 images = sample['images']
 intrinsic = sample['intrinsic']
@@ -34,7 +34,8 @@ source_image2 = images[2, ...].unsqueeze(0)
 intrinsic = intrinsic.unsqueeze(0)
 
 pose_model = poseNetwork()
-pose_model.load_state_dict(torch.load(r'pose_model_save\pose_model_epoch_5.pth', weights_only=True))
+# pose_model.load_state_dict(torch.load(r'pose_model_save\pose_model_epoch_20.pth', weights_only=True))
+pose_model.load_state_dict(torch.load(r'pose_model_save\best_pose_model_epoch.pth', weights_only=True))
 
 pose1 = pose_model(target_image, source_image1) # target에서 source로의 회전과 이동
 pose2 = pose_model(target_image, source_image2) # target에서 source로의 회전과 이동
@@ -42,8 +43,9 @@ pose2 = pose_model(target_image, source_image2) # target에서 source로의 회�
 extrinsic1 = get_extrinsic(pose1) # target에서 source로의 외부행렬
 extrinsic2 = get_extrinsic(pose2) # target에서 source로의 외부행렬
 
-voxFormer = VoxFormer(d_model = 128, pred_num=1, image_height=192, image_width=640)
-voxFormer.load_state_dict(torch.load(r'depth_model_save\depth_model_epoch_5.pth', weights_only=True))
+depth_voxel_moxel = VoxFormer(d_model = 128, pred_num=1, image_height=192, image_width=640)
+# depth_voxel_moxel.load_state_dict(torch.load(r'depth_model_save\depth_model_epoch_20.pth', weights_only=True))
+depth_voxel_moxel.load_state_dict(torch.load(r'depth_model_save\best_depth_model_epoch.pth', weights_only=True))
 
 input_image = torch.stack([source_image1, target_image, source_image2], dim=1)
 input_intrinsic = torch.stack([intrinsic, intrinsic, intrinsic], dim=1)
@@ -53,10 +55,10 @@ input_extrinsic = torch.stack([extrinsic1, torch.eye(4).unsqueeze(0), extrinsic2
 # print(input_intrinsic.shape)
 # print(input_extrinsic.shape)
 
-fine_depth, voxel = voxFormer(input_image, input_intrinsic, input_extrinsic)
-
+fine_depth, voxel, voxelised = depth_voxel_moxel(input_image, input_intrinsic, input_extrinsic)
 
 print(voxel.shape)
+print(voxelised.shape)
 
 # project_model = projector()
 # projected_image_1 = project_model(dummy_source_image1, fine_depth, pose1, dummy_intrinsic)
@@ -88,7 +90,25 @@ combined_img = np.hstack((target_image, disp_magma))
 pil_img = Image.fromarray(combined_img)
 pil_img.show()
 
-pred_voxel = torch.sigmoid(voxel[0, 0]).detach().cpu()
-pred_voxel = (pred_voxel > 0.5).numpy()
-print(pred_voxel.shape)
+pred_voxel = F.softmax(voxel[0, 0], dim=-1).detach().cpu()
+pred_voxel = (pred_voxel > 0.3).numpy()
+
+# prob_dist = F.softmax(voxel[0, 0], dim=-1).detach().cpu()
+
+# # Z축(깊이) 방향으로 가장 확률이 높은 인덱스를 찾음 [Y, X]
+# max_indices = torch.argmax(prob_dist, dim=-1)
+
+# # 빈 복셀 맵 생성
+# clean_voxel = np.zeros_like(prob_dist.numpy())
+
+# # Y, X 좌표를 돌면서 가장 확률이 높은 Z 위치에만 1을 찍음 (노이즈 필터링 0.1)
+# Y, X = max_indices.shape
+# for y in range(Y):
+#     for x in range(X):
+#         z = max_indices[y, x]
+#         if prob_dist[y, x, z] > 0.1: # 최소 10% 이상의 확신이 있을 때만
+#             clean_voxel[y, x, z] = 1
+
+# pred_voxel = clean_voxel
+
 drawVoxel(pred_voxel)

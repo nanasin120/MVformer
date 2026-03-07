@@ -2,7 +2,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torchvision.models import resnet18, ResNet18_Weights
-import math
 
 
 # --- Stage 1 ---
@@ -20,29 +19,29 @@ class depthNet(nn.Module):
         return depth # [B * N, D(45), 24, 77]
 
 class occupiedNet(nn.Module):
-    def __init__(self, channel):
+    def __init__(self, channel=16):
         super(occupiedNet, self).__init__()
         self.layer1 = nn.Sequential( # 차원을 늘려 특징 뽑아내기 + 크기 압축
-            nn.Conv2d(in_channels=channel, out_channels=2 * channel, kernel_size=3, stride=2, padding=1),
-            nn.BatchNorm2d(2 * channel),
+            nn.Conv3d(in_channels=1, out_channels= channel, kernel_size=3, stride=2, padding=1),
+            nn.BatchNorm3d(channel),
             nn.ReLU()
         )
         self.layer2 = nn.Sequential( # 특징을 더 농축하기
-            nn.Conv2d(in_channels=2 * channel, out_channels=2 * channel, kernel_size=3, padding=1),
-            nn.BatchNorm2d(2 * channel),
+            nn.Conv3d(in_channels= channel, out_channels=2 * channel, kernel_size=3, padding=1),
+            nn.BatchNorm3d(2 * channel),
             nn.ReLU()
         )
         self.layer3 = nn.Sequential( # 차원을 다시 줄이기
-            nn.Conv2d(in_channels=2 * channel, out_channels=channel, kernel_size=1),
+            nn.Conv3d(in_channels=2 * channel, out_channels=1, kernel_size=1),
             nn.Sigmoid()
         )
 
     def forward(self, x):
-        # x : [B, 64, 64, 64]
-        x = self.layer1(x) # x : [B, 64, 32, 32]
-        x = self.layer2(x) # x : [B, 64, 32, 32]
-        x_out = self.layer3(x) # x_out : [B, 64, 32, 32]
-        return x_out # x_out : [B, 64, 32, 32]
+        # x : [B, 1, 64, 64, 64]
+        x = self.layer1(x) # x : [B, 1, 32, 32, 32]
+        x = self.layer2(x) # x : [B, 1, 32, 32, 32]
+        x_out = self.layer3(x) # x_out : [B, 1, 32, 32, 32]
+        return x_out.squeeze(1) # x_out : [B, 32, 32, 32]
 
 # --- Stage 2 ---
 
@@ -166,10 +165,41 @@ class ResidualBlock(nn.Module):
         x_out = self.relu(identity + x)
         return x_out
 
+class render_depth_from_voxels(nn.Module):
+    def __init__(self, d_model = 128):
+        super(render_depth_from_voxels, self).__init__()
+        self.d_model = d_model
+        self.reduce_feature = nn.Conv2d(d_model, 16, kernel_size=1)
+
+        self.layer = nn.Sequential(
+            nn.Conv2d(16 + 1, 32, kernel_size=3, padding=1),
+            nn.ELU(),
+            nn.Conv2d(32, 1, kernel_size=3, padding=1),
+            nn.Sigmoid()
+        )
+    def forward(self, coarse_depth, image_feature):
+        # coarse_depth : [B, 1, image_height, image_width]
+        # image_feature : [B * N, d_model, 24, 77]
+        B = coarse_depth.shape[0]
+        N = image_feature.shape[0] // B
+        H, W = coarse_depth.shape[2], coarse_depth.shape[3]
+        h, w = image_feature.shape[2], image_feature.shape[3]
+
+        image_feature = image_feature.view(B, N, self.d_model, h, w).contiguous()
+        feature = self.reduce_feature(image_feature[:, 1, ...])
+        feature = F.interpolate(feature, size=(H, W), mode='bilinear')
+
+        combine = torch.cat([coarse_depth, feature], dim=1) # [B, 16 + 1, H, W]
+        refined_depth = self.layer(combine)
+        
+        return refined_depth
+
 class VoxFormer(nn.Module):
     def __init__(self, d_model = 128, pred_num=4, image_height=192, image_width=624):
         super(VoxFormer, self).__init__()
         # --- Stage 1 ---
+        self.depth_bin = 45 # 깊이 차원 개수
+
         resnet = resnet18(weights=ResNet18_Weights.DEFAULT)
         self.backbone = nn.Sequential( # resnet18. 정보 응축
             resnet.conv1, resnet.bn1, resnet.relu, resnet.maxpool,
@@ -180,8 +210,8 @@ class VoxFormer(nn.Module):
             nn.BatchNorm2d(d_model),
             nn.ReLU()
         )
-        self.depthNet = depthNet(d_model, 45) # neck이후 사용할 것. 깊이를 뽑아낼거임
-        self.occupiedNet = occupiedNet(64) # 확률 복셀을 보다 더 확실하게 만들어줌
+        self.depthNet = depthNet(d_model, self.depth_bin) # neck이후 사용할 것. 깊이를 뽑아낼거임
+        self.occupiedNet = occupiedNet() # 확률 복셀을 보다 더 확실하게 만들어줌
 
         # --- Stage 2 ---
         self.deformable_cross_attention = nn.ModuleList([
@@ -219,7 +249,8 @@ class VoxFormer(nn.Module):
 
             nn.Conv3d(pred_num * 8, pred_num, kernel_size=1)
         )
-        self.upsample = nn.ConvTranspose3d(pred_num, pred_num, kernel_size=(3, 4, 4), stride=(1, 2, 2), padding=(1, 1, 1))
+        self.upsample = nn.ConvTranspose3d(pred_num, pred_num, kernel_size=4, stride=2, padding=1)
+        self.render_depth = render_depth_from_voxels(d_model)
 
         # 시간을 11초에서 4초로 일단 단축
 
@@ -228,12 +259,14 @@ class VoxFormer(nn.Module):
         self.grid_height = image_height//8 # depthNet이후 이미지 높이
         self.grid_width = image_width//8 # depthNet이후 이미지 너비
         self.depth_min = 0.5 # 최소 깊이 
-        self.depth_max = 3.5 + 1 # 최대 깊이 + 1
-        self.depth_bin = 45 # 깊이 차원 개수
-        self.voxel_x = 64 # 복셀 
-        self.voxel_y = 64 # 복셀 
+        self.depth_max = 3.0 # 최대 깊이
+
+        self.voxel_x = 160 # 복셀 
+        self.voxel_y = 48 # 복셀 
         self.voxel_z = 64 # 복셀 
-        self.voxel_size = 0.05 # 복셀 사이즈
+        self.voxel_size = 0.01 # 복셀 사이즈
+        # 0.5 ~ 0.5 + voxel/voxel_size 이 안에 들어가는 놈들만 복셀로 나옴
+        
         self.k = 5000 # attention할 복셀의 개수
         self.pred_num = pred_num
 
@@ -263,7 +296,9 @@ class VoxFormer(nn.Module):
 
         geometry = self.get_geometry(intrinics, extrinics) # geometry = [B, N, 45, 24, 77, 3] 좌우, 높이, 앞뒤
         voxelized_pseudo_point_cloud = self.voxelization(depth_disparity, geometry) # [B, 16, 64, 64]
-        M_out = self.occupiedNet(voxelized_pseudo_point_cloud) # [B, 16, 32, 32]
+        voxelized_pseudo_point_cloud = voxelized_pseudo_point_cloud.unsqueeze(1) # [B, 1, 64, 64, 64]
+
+        M_out = self.occupiedNet(voxelized_pseudo_point_cloud) # [B, 32, 32, 32]
         query_proposals = self.get_query_proposal(M_out)  # [B, 2500, 3] 높이, 좌우, 앞뒤
         # t1.record()
         # torch.cuda.synchronize()
@@ -286,12 +321,12 @@ class VoxFormer(nn.Module):
         query = content_embedding + position_embedding
 
         batch_idx = torch.arange(B, device=query.device).view(B, 1).expand(B, self.k)
-        grid_size = torch.tensor([self.voxel_y, self.voxel_x//2, self.voxel_z//2], device=query_proposals.device) # 높이, 좌우, 앞뒤
+        grid_size = torch.tensor([self.voxel_y//2, self.voxel_x//2, self.voxel_z//2], device=query_proposals.device) # 높이, 좌우, 앞뒤
         reference_points_3d = query_proposals / (grid_size - 1.0) # 높이, 좌우, 앞뒤
         reference_points_3d = reference_points_3d[..., [1, 0, 2]]
 
         x_idx = torch.clamp(query_proposals[..., 1].long(), 0, self.voxel_x//2 - 1) # 좌우
-        y_idx = torch.clamp(query_proposals[..., 0].long(), 0, self.voxel_y - 1) # 높이
+        y_idx = torch.clamp(query_proposals[..., 0].long(), 0, self.voxel_y//2 - 1) # 높이
         z_idx = torch.clamp(query_proposals[..., 2].long(), 0, self.voxel_z//2 - 1) # 앞뒤
 
         # t1.record()
@@ -313,7 +348,7 @@ class VoxFormer(nn.Module):
 
         # t0.record()
         for i in range(2):
-            voxel_volume = torch.zeros(B, 128, self.voxel_x//2, self.voxel_y, self.voxel_z//2, device=query.device)
+            voxel_volume = torch.zeros(B, 128, self.voxel_z//2, self.voxel_y//2, self.voxel_x//2, device=query.device)
             voxel_volume[batch_idx, :, z_idx, y_idx, x_idx] = query
             query = query + self.deformable_self_attention[i](self.layer_norm_s_1[i](query), reference_points_3d, voxel_volume, mask)
             query = query + self.feedforwardNetwork_s[i](self.layer_norm_s_2[i](query))
@@ -324,19 +359,20 @@ class VoxFormer(nn.Module):
 
         # t0.record()
         logits = self.classifier(query)
-        low_res_grid = torch.zeros(B, self.pred_num, self.voxel_y, self.voxel_x//2, self.voxel_z//2, device=logits.device)
+        # low_res_grid = torch.full((B, self.pred_num, self.voxel_y//2, self.voxel_x//2, self.voxel_z//2), fill_value=-1e4 , device=logits.device)
+        low_res_grid = torch.zeros(B, self.pred_num, self.voxel_y//2, self.voxel_x//2, self.voxel_z//2, device=logits.device)
         low_res_grid[batch_idx, :, y_idx, x_idx, z_idx] = logits
 
         out = self.upsample(low_res_grid) 
         out = out + self.completion_head(out) 
 
-        fine_depth = self.render_depth_from_voxels(out, self.depth_min, self.depth_max)
+        fine_depth = self.render_depth_from_voxels(out, image_features, self.depth_min, self.depth_max)
 
         # t1.record()
         # torch.cuda.synchronize()
         #print(f'Until End : {t0.elapsed_time(t1)/1000:.4f}s')
 
-        return fine_depth, out
+        return fine_depth, out, voxelized_pseudo_point_cloud
 
 # --- Stage 1 ---
 
@@ -371,10 +407,10 @@ class VoxFormer(nn.Module):
         # point_w = [B, N, 45, H/8, W/8, 3] 좌우, 높이, 앞뒤
         return points_w[..., :3, 0]
 
-    
     def voxelization(self, depth_disparity, geometry):
         # depth_disparity : [B, N, 45, 24, 77] 
         # geometry        : [B, N, 45, 24, 77, 3] [좌우, 높이, 앞뒤]
+        
         B, N, D, H, W, _ = geometry.shape
         device = geometry.device
 
@@ -402,7 +438,8 @@ class VoxFormer(nn.Module):
         idx = batch_idx * (self.voxel_x * self.voxel_y * self.voxel_z) + nx * (self.voxel_y * self.voxel_z) + ny * self.voxel_z + nz
 
         voxels = torch.zeros((B * self.voxel_x * self.voxel_y * self.voxel_z), device=device)
-        voxels.index_add_(0, idx, flat_depth_disparity)
+        #voxels.index_add_(0, idx, flat_depth_disparity)
+        voxels.scatter_reduce_(0, idx, flat_depth_disparity, reduce="amax", include_self=False)
 
         voxels = voxels.view(B, self.voxel_x, self.voxel_y, self.voxel_z).permute(0, 2, 1, 3) # [B, 16, 64, 64] [높이, 좌우, 앞뒤]
         voxels = torch.clamp(voxels, 0.0, 1.0)
@@ -410,9 +447,9 @@ class VoxFormer(nn.Module):
         return voxels # [B, 16, 64, 64]
 
     def get_query_proposal(self, M_out):
-        # M_out : [B, 16, 32, 32] 높이, 좌우, 앞뒤 
+        # M_out : [B, 32, 32, 32] 높이, 좌우, 앞뒤 
         B, Y, X, Z = M_out.shape
-        M_out = M_out.view(B, -1) # [B, 16 * 32 * 32]
+        M_out = M_out.view(B, -1) # [B, 32 * 32 * 32]
         topk_value, topk_indexes = torch.topk(M_out, self.k, dim=-1) # 2500개만 뽑기
 
         y = topk_indexes // (X * Z)
@@ -461,16 +498,19 @@ class VoxFormer(nn.Module):
         return reference_point, mask
 
     
-    def render_depth_from_voxels(self, voxels, voxel_depth_min=0.5, voxel_depth_max=4.5):
+    def render_depth_from_voxels(self, voxels, image_feature, voxel_depth_min=0.5, voxel_depth_max=4.5):
         B, _, Y, X, Z = voxels.shape
         
         prob_dist = F.softmax(voxels, dim=-1) # [B, 1, Y, X, Z]
         
         depth_values = torch.linspace(voxel_depth_min, voxel_depth_max, Z, device=voxels.device)
-        depth_values = depth_values.view(1, 1, 1, 1, Z) 
+        depth_values = depth_values.view(1, 1, 1, 1, Z)     
         
-        coarse_depth = torch.sum(prob_dist * depth_values, dim=-1)
+        coarse_depth = torch.sum(prob_dist * depth_values, dim=-1) # [B, 1, Y, X, Z]
+        coarse_depth = F.interpolate(coarse_depth, size=(self.image_height, self.image_width), mode='bilinear', align_corners=False)
         
-        fine_depth = F.interpolate(coarse_depth, size=(self.image_height, self.image_width), mode='bilinear', align_corners=False)
-        
+        fine_depth = self.render_depth(coarse_depth, image_feature)
+
+        fine_depth = fine_depth * (voxel_depth_max - voxel_depth_min) + voxel_depth_min
+
         return fine_depth
